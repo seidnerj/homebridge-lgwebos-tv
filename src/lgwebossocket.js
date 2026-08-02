@@ -265,8 +265,18 @@ class LgWebOsSocket extends EventEmitter {
             let data;
             let messageContent;
 
+            // The socketOpen check on entry is not enough: getCid above awaits, and the TV can drop the
+            // connection in that window. The close handler runs cleanupSocket, which sets this.socket to
+            // null, so by the time the write happens the handle checked on entry may be gone. Validate
+            // the live handle right before writing and treat a closed socket the same way as a socket
+            // that was never open - a dropped connection is not an error worth reporting.
             const sendAsync = (socket, content) =>
                 new Promise((resolve, reject) => {
+                    if (!socket || socket.readyState !== socket.OPEN) {
+                        if (this.logDebug) this.emit('debug', 'Socket closed before the message could be sent');
+                        resolve(false);
+                        return;
+                    }
                     socket.send(content, (err) => err ? reject(err) : resolve(true));
                 });
 
@@ -279,7 +289,7 @@ class LgWebOsSocket extends EventEmitter {
                     const keyValuePairs = Object.entries(payload).map(([k, v]) => `${k}:${v}`);
                     keyValuePairs.unshift(`type:${type}`);
                     const array = keyValuePairs.join('\n') + '\n\n';
-                    await sendAsync(this.specializedSocket, array);
+                    if (!await sendAsync(this.specializedSocket, array)) return;
                     return true;
                 }
                 case 'alert': {
@@ -290,7 +300,7 @@ class LgWebOsSocket extends EventEmitter {
                     const alertPayload = { title, message, modal: true, buttons, onclose: onClose, onfail: onFail, type: 'confirm', timeout: 0 };
                     data = { id: cid, type: 'request', uri: ApiUrls.CreateAlert, payload: alertPayload };
                     messageContent = JSON.stringify(data);
-                    await sendAsync(this.socket, messageContent);
+                    if (!await sendAsync(this.socket, messageContent)) return;
                     if (this.logDebug) this.emit('debug', `Alert send: ${messageContent}`);
                     return true;
                 }
@@ -299,14 +309,14 @@ class LgWebOsSocket extends EventEmitter {
                     const toastPayload = { message, iconData: null, iconExtension: null, onClick: payload };
                     data = { id: cid, type: 'request', uri: ApiUrls.CreateToast, payload: toastPayload };
                     messageContent = JSON.stringify(data);
-                    await sendAsync(this.socket, messageContent);
+                    if (!await sendAsync(this.socket, messageContent)) return;
                     if (this.logDebug) this.emit('debug', `Toast send: ${messageContent}`);
                     return true;
                 }
                 default: {
                     data = { id: cid, type, uri, payload };
                     messageContent = JSON.stringify(data);
-                    await sendAsync(this.socket, messageContent);
+                    if (!await sendAsync(this.socket, messageContent)) return;
                     if (this.logDebug) this.emit('debug', `Socket send: ${messageContent}`);
                     return true;
                 }
@@ -351,6 +361,14 @@ class LgWebOsSocket extends EventEmitter {
                 })
                 .on('pong', async () => {
                     if (this.logDebug) this.emit('debug', `Socket received heartbeat`);
+                    // A pong queued before the connection dropped is still delivered after the close handler
+                    // has run cleanupSocket. Without this guard it flips socketOpen back to true while
+                    // this.socket is already null, and the two startup requests below then write into a dead
+                    // handle. Ignore heartbeats that belong to a socket that is no longer the live one.
+                    if (this.socket !== socket || socket.readyState !== socket.OPEN) {
+                        if (this.logDebug) this.emit('debug', `Socket heartbeat ignored, connection is no longer current`);
+                        return;
+                    }
                     if (!this.socketOpen) {
                         this.socketOpen = true;
                         await this.getSystemInfo();
